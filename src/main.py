@@ -56,7 +56,7 @@ COLORS: Dict[str, tuple[int, int, int]] = {
     "btn": (51, 65, 85),
     "btn_active": (37, 99, 235),
     "text": (248, 250, 252),
-    "muted": (148, 163, 184),
+    "muted": (203, 213, 225),
 }
 
 
@@ -111,6 +111,7 @@ def draw_wrapped_text(
     y: int,
     max_width: int,
     line_height: int = 20,
+    max_y: Optional[int] = None,
 ) -> int:
     words = text.split()
     lines: List[str] = []
@@ -127,6 +128,8 @@ def draw_wrapped_text(
         lines.append(current)
 
     for line in lines:
+        if max_y is not None and y + line_height > max_y:
+            break
         surf = font.render(line, True, color)
         surface.blit(surf, (x, y))
         y += line_height
@@ -328,8 +331,9 @@ def run_game(
         pygame.draw.rect(screen, COLORS["panel"], panel_rect)
 
         x = board_w + 14
+        content_w = panel_w - 28
         y = 14
-        y = draw_wrapped_text(screen, "STATUS & TELEMETRI", font_bold, COLORS["text"], x, y, panel_w - 28, 20) + 4
+        y = draw_wrapped_text(screen, "STATUS & TELEMETRI", font_bold, COLORS["text"], x, y, content_w, 20) + 4
 
         planner_label = f"MIXED ({get_mixed_used_algo()})" if planner_name == "MIXED" else planner_name
         map_label = map_files[map_idx].name if map_files else "DEFAULT"
@@ -347,22 +351,31 @@ def run_game(
             f"LLM Mode   : {'GEMINI' if caller else 'OFFLINE'}",
         ]
         for line in stats:
-            y = draw_wrapped_text(screen, line, font, COLORS["text"], x, y, panel_w - 28, 18)
+            y = draw_wrapped_text(screen, line, font, COLORS["text"], x, y, content_w, 18)
+
+        # Zona footer terkunci di bagian bawah panel
+        footer_h = 52
+        footer_top = board_h - footer_h
+        footer_line_y = footer_top - 8
+        done_reserve = 26 if env.state.done else 0
+        dialog_min_h = 74 + done_reserve
 
         # Tombol pemilihan level (grid 4 kolom di panel)
         map_buttons.clear()
         if map_files:
             y += 8
-            y = draw_wrapped_text(screen, "PILIH LEVEL (KLIK)", font_bold, COLORS["text"], x, y, panel_w - 28, 20) + 4
+            y = draw_wrapped_text(screen, "PILIH LEVEL (KLIK)", font_bold, COLORS["text"], x, y, content_w, 20) + 4
             cols_btn = 4
             gap = 6
-            btn_w = (panel_w - 28 - gap * (cols_btn - 1)) // cols_btn
+            btn_w = (content_w - gap * (cols_btn - 1)) // cols_btn
             btn_h = 26
+            btn_limit_y = footer_line_y - dialog_min_h - 14
+            rows_used = 0
             for i, p in enumerate(map_files):
                 row_i, col_i = divmod(i, cols_btn)
                 bx = x + col_i * (btn_w + gap)
                 by = y + row_i * (btn_h + gap)
-                if by + btn_h > board_h - 175:
+                if by + btn_h > btn_limit_y:
                     break
                 rect = pygame.Rect(bx, by, btn_w, btn_h)
                 map_buttons.append((rect, i))
@@ -371,20 +384,74 @@ def run_game(
                 short_name = p.stem[:6]
                 txt = font.render(short_name, True, COLORS["text"])
                 screen.blit(txt, (bx + (btn_w - txt.get_width()) // 2, by + (btn_h - txt.get_height()) // 2))
-            rows_used = min((len(map_files) + cols_btn - 1) // cols_btn, max(0, (board_h - 175 - y) // (btn_h + gap)))
-            y += rows_used * (btn_h + gap) + 6
+                rows_used = max(rows_used, row_i + 1)
+            y += rows_used * (btn_h + gap) + 8
 
-        pygame.draw.line(screen, COLORS["grid"], (x, y), (board_w + panel_w - 14, y), 1)
-        y += 8
+        # Garis pemisah & area dialog (terkunci di atas footer)
+        dialog_y = min(max(y, 10), footer_line_y - dialog_min_h)
+        pygame.draw.line(screen, COLORS["grid"], (x, footer_line_y), (board_w + panel_w - 14, footer_line_y), 1)
 
-        y = draw_wrapped_text(screen, f"DIALOG ({last_dialogue.source.upper()})", font_bold, COLORS["token"], x, y, panel_w - 28, 20)
-        y = draw_wrapped_text(screen, f"\"{last_dialogue.dialog}\"", font, COLORS["text"], x, y, panel_w - 28, 18)
+        dialog_text_max_y = footer_line_y - 26 if env.state.done else footer_line_y - 4
+        dy = draw_wrapped_text(
+            screen,
+            f"DIALOG ({last_dialogue.source.upper()})",
+            font_bold,
+            COLORS["token"],
+            x,
+            dialog_y,
+            content_w,
+            20,
+            max_y=footer_line_y - 4,
+        )
+        dy = draw_wrapped_text(
+            screen,
+            f"\"{last_dialogue.dialog}\"",
+            font,
+            COLORS["text"],
+            x,
+            dy,
+            content_w,
+            18,
+            max_y=dialog_text_max_y,
+        )
 
         if env.state.done:
-            y += 8
-            draw_wrapped_text(screen, f"SELESAI: {env.state.winner} (R)", font_bold, COLORS["exit"], x, y, panel_w - 28, 20)
+            draw_wrapped_text(
+                screen,
+                f"SELESAI: {env.state.winner} (R)",
+                font_bold,
+                COLORS["exit"],
+                x,
+                min(dy + 4, footer_line_y - 22),
+                content_w,
+                18,
+                max_y=footer_line_y - 2,
+            )
 
-        draw_wrapped_text(screen, "WASD/Panah | Tab algo | [/] map | G | R", font, COLORS["muted"], x, board_h - 32, panel_w - 28, 16)
+        # Footer instruksi 2 baris (tidak terpotong)
+        pygame.draw.rect(screen, COLORS["panel"], (board_w, footer_top, panel_w, footer_h))
+        draw_wrapped_text(
+            screen,
+            "WASD/Panah | Tab: algo | [/]: map",
+            font,
+            COLORS["muted"],
+            x,
+            footer_top + 4,
+            content_w,
+            18,
+            max_y=footer_top + 24,
+        )
+        draw_wrapped_text(
+            screen,
+            "Klik level | G: overlay | R: reset",
+            font,
+            COLORS["muted"],
+            x,
+            footer_top + 24,
+            content_w,
+            18,
+            max_y=board_h - 2,
+        )
 
         pygame.display.flip()
         clock.tick(60)
