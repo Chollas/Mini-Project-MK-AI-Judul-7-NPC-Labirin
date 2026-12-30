@@ -1,5 +1,7 @@
 import argparse
 from pathlib import Path
+import threading
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 import pygame
 
@@ -58,6 +60,9 @@ COLORS: Dict[str, tuple[int, int, int]] = {
     "text": (248, 250, 252),
     "muted": (203, 213, 225),
 }
+
+LLM_EVENT_COOLDOWN_SEC = 2.0
+LLM_CACHE_TTL_SEC = 45.0
 
 
 def load_env(map_path: Optional[str], max_ticks: int = 300) -> MazeEnv:
@@ -136,6 +141,25 @@ def draw_wrapped_text(
     return y
 
 
+def _log_dialogue(res: DialogueResult, round_id: int, tag: Optional[str] = None) -> None:
+    label = (tag or res.source).upper()
+    print(
+        f"[LLM][r={round_id}][{label}] event={res.event_type} "
+        f"reason={res.reason} latency_ms={res.latency_ms:.1f}"
+    )
+
+
+def _clone_as_cached(res: DialogueResult) -> DialogueResult:
+    return DialogueResult(
+        dialog=res.dialog,
+        ekspresi=res.ekspresi,
+        source="cache",
+        reason=f"cached:{res.reason}",
+        latency_ms=0.0,
+        event_type=res.event_type,
+    )
+
+
 def run_game(
     map_path: Optional[str],
     use_llm: bool,
@@ -165,12 +189,146 @@ def run_game(
     player_queue: List[str] = []
     map_buttons: List[Tuple[pygame.Rect, int]] = []
 
+    # State sinkronisasi worker LLM (non-blocking + latest-only queue + cache)
+    llm_lock = threading.Lock()
+    llm_inflight = False
+    llm_seq = 0
+    round_id = 0
+    pending_dialogue: Optional[Tuple[int, DialogueResult, bool]] = None
+    latest_queued_req: Optional[Tuple[int, str, str, int, int, str, int]] = None
+    event_last_call_ts: Dict[Tuple[str, str], float] = {}
+    dialogue_cache: Dict[Tuple[str, str, str], Tuple[float, DialogueResult]] = {}
+
+    def _start_worker(req: Tuple[int, str, str, int, int, str, int]) -> None:
+        nonlocal llm_inflight, llm_seq, event_last_call_ts
+        req_round, event_type, mode, dist, k_power, planner_name, ticks = req
+
+        with llm_lock:
+            llm_inflight = True
+            llm_seq += 1
+            seq = llm_seq
+            event_last_call_ts[(event_type, mode)] = time.monotonic()
+
+        def _worker() -> None:
+            nonlocal llm_inflight, pending_dialogue, latest_queued_req
+            try:
+                res = generate_npc_dialogue(
+                    event_type=event_type,
+                    mode=mode,
+                    dist=dist,
+                    k_power=k_power,
+                    planner=planner_name,
+                    ticks=ticks,
+                    caller=caller,
+                )
+                with llm_lock:
+                    if seq == llm_seq and req_round == round_id:
+                        is_live_llm = res.source.lower() == "llm"
+                        if is_live_llm:
+                            dialogue_cache[(event_type, mode, planner_name)] = (
+                                time.monotonic(),
+                                res,
+                            )
+                        pending_dialogue = (req_round, res, is_live_llm)
+            finally:
+                next_req: Optional[Tuple[int, str, str, int, int, str, int]] = None
+                with llm_lock:
+                    llm_inflight = False
+                    if latest_queued_req is not None:
+                        cand_round = latest_queued_req[0]
+                        latest_queued_req = None
+                        if cand_round == round_id:
+                            next_req = candidate = cand_round and None  # placeholder below
+                if False:
+                    pass
+
+        def _worker_with_drain() -> None:
+            nonlocal llm_inflight, pending_dialogue, latest_queued_req
+            try:
+                res = generate_npc_dialogue(
+                    event_type=event_type,
+                    mode=mode,
+                    dist=dist,
+                    k_power=k_power,
+                    planner=planner_name,
+                    ticks=ticks,
+                    caller=caller,
+                )
+                with llm_lock:
+                    if seq == llm_seq and req_round == round_id:
+                        is_live_llm = res.source.lower() == "llm"
+                        if is_live_llm:
+                            dialogue_cache[(event_type, mode, planner_name)] = (
+                                time.monotonic(),
+                                res,
+                            )
+                        pending_dialogue = (req_round, res, is_live_llm)
+            finally:
+                next_req: Optional[Tuple[int, str, str, int, int, str, int]] = None
+                with llm_lock:
+                    llm_inflight = False
+                    if latest_queued_req is not None:
+                        if latest_queued_req[0] == round_id:
+                            next_req = latest_queued_req
+                        latest_queued_req = None
+                if next_req is not None:
+                    _start_worker(next_req)
+
+        threading.Thread(target=_worker_with_drain, daemon=True).start()
+
+    def enqueue_dialogue_async(
+        event_type: str,
+        mode: str,
+        dist: int,
+        k_power: int,
+        planner_name: str,
+        ticks: int,
+        active_round: int,
+        force: bool = False,
+    ) -> Optional[DialogueResult]:
+        if not caller:
+            return None
+
+        now = time.monotonic()
+        cache_key = (event_type, mode, planner_name)
+        event_key = (event_type, mode)
+
+        cached_res: Optional[DialogueResult] = None
+        req = (active_round, event_type, mode, dist, k_power, planner_name, ticks)
+
+        with llm_lock:
+            cached_entry = dialogue_cache.get(cache_key)
+            if cached_entry is not None:
+                cached_ts, cached_obj = cached_entry
+                if (now - cached_ts) <= LLM_CACHE_TTL_SEC:
+                    cached_res = _clone_as_cached(cached_obj)
+
+            if not force:
+                last_ts = event_last_call_ts.get(event_key, -1e9)
+                if (now - last_ts) < LLM_EVENT_COOLDOWN_SEC:
+                    return cached_res
+
+            if llm_inflight:
+                # Simpan hanya event terbaru (1 slot) agar transisi mode tidak terbuang
+                latest_queued_req = req
+                return cached_res
+
+        _start_worker(req)
+        return cached_res
+
     def start_round(
         target_map: Optional[Path],
     ) -> Tuple[MazeEnv, pygame.Surface, int, int, int, PlanResult, DialogueResult]:
-        nonlocal player_queue
+        nonlocal player_queue, round_id, llm_seq, pending_dialogue, latest_queued_req
         player_queue.clear()
         reset_mixed_state()
+
+        with llm_lock:
+            round_id += 1
+            llm_seq += 1
+            pending_dialogue = None
+            latest_queued_req = None
+            current_round = round_id
 
         new_env = load_env(str(target_map) if target_map else None)
         active_ts = compute_fit_tile_size(
@@ -188,15 +346,29 @@ def run_game(
 
         p_name, p_fn = PLANNERS[planner_idx]
         plan = p_fn(new_env, new_env.state.npc_pos, new_env.state.player_pos, new_env.state.mode, 20.0)
-        dlg = generate_npc_dialogue(
+
+        fallback_dlg = generate_npc_dialogue(
             event_type="START_CHASE",
             mode=new_env.state.mode,
             dist=manhattan(new_env.state.npc_pos, new_env.state.player_pos),
             k_power=new_env.state.k_power,
             planner=p_name,
             ticks=new_env.state.ticks,
-            caller=caller,
+            caller=None,
         )
+
+        cached = enqueue_dialogue_async(
+            event_type="START_CHASE",
+            mode=new_env.state.mode,
+            dist=manhattan(new_env.state.npc_pos, new_env.state.player_pos),
+            k_power=new_env.state.k_power,
+            planner_name=p_name,
+            ticks=new_env.state.ticks,
+            active_round=current_round,
+            force=True,
+        )
+        dlg = cached if cached is not None else fallback_dlg
+        _log_dialogue(dlg, current_round, tag="CACHE_PRE" if cached else "PRE")
         return new_env, surf, bw, bh, active_ts, plan, dlg
 
     active_map = map_files[map_idx] if map_files else None
@@ -258,15 +430,42 @@ def run_game(
             state, transition_event = env.step(p_act, last_plan.action)
 
             if transition_event:
-                last_dialogue = generate_npc_dialogue(
+                cached = enqueue_dialogue_async(
                     event_type=transition_event,
                     mode=state.mode,
                     dist=manhattan(state.npc_pos, state.player_pos),
                     k_power=state.k_power,
-                    planner=planner_name,
+                    planner_name=planner_name,
                     ticks=state.ticks,
-                    caller=caller,
+                    active_round=round_id,
+                    force=False,
                 )
+                if cached is not None:
+                    last_dialogue = cached
+                    _log_dialogue(last_dialogue, round_id, tag="CACHE")
+                else:
+                    last_dialogue = generate_npc_dialogue(
+                        event_type=transition_event,
+                        mode=state.mode,
+                        dist=manhattan(state.npc_pos, state.player_pos),
+                        k_power=state.k_power,
+                        planner=planner_name,
+                        ticks=state.ticks,
+                        caller=None,
+                    )
+                    _log_dialogue(last_dialogue, round_id, tag="PRE")
+
+        # Ambil hasil worker LLM jika sudah siap
+        with llm_lock:
+            is_thinking = llm_inflight or (latest_queued_req is not None)
+            if pending_dialogue is not None:
+                res_round, res_obj, is_live_llm = pending_dialogue
+                pending_dialogue = None
+                if res_round == round_id:
+                    # Jangan timpa dialog LLM/CACHE yang sudah tampil dengan FALLBACK
+                    if is_live_llm or last_dialogue.source.lower() not in ("llm", "cache"):
+                        last_dialogue = res_obj
+                    _log_dialogue(res_obj, res_round)
 
         pad = max(2, active_ts // 9)
         line_w = 2 if active_ts >= 24 else 1
@@ -337,6 +536,7 @@ def run_game(
 
         planner_label = f"MIXED ({get_mixed_used_algo()})" if planner_name == "MIXED" else planner_name
         map_label = map_files[map_idx].name if map_files else "DEFAULT"
+        llm_status = "THINKING" if (caller and is_thinking) else ("GEMINI" if caller else "OFFLINE")
         stats = [
             f"Map        : {map_label} ([/])",
             f"Tile Size  : {active_ts}px (auto)",
@@ -348,7 +548,7 @@ def run_game(
             f"Path Cost  : {last_plan.path_cost}",
             f"Plan Time  : {last_plan.elapsed_ms:.2f} ms",
             f"Overlay    : {'ON' if show_overlay else 'OFF'} (G)",
-            f"LLM Mode   : {'GEMINI' if caller else 'OFFLINE'}",
+            f"LLM Mode   : {llm_status}",
         ]
         for line in stats:
             y = draw_wrapped_text(screen, line, font, COLORS["text"], x, y, content_w, 18)
@@ -391,10 +591,15 @@ def run_game(
         dialog_y = min(max(y, 10), footer_line_y - dialog_min_h)
         pygame.draw.line(screen, COLORS["grid"], (x, footer_line_y), (board_w + panel_w - 14, footer_line_y), 1)
 
+        src_label = "THINKING" if (caller and is_thinking and last_dialogue.source.lower() == "fallback") else last_dialogue.source.upper()
+        dialog_header = f"DIALOG ({src_label})"
+        if caller and is_thinking and src_label != "THINKING":
+            dialog_header = f"{dialog_header} · SYNC"
+
         dialog_text_max_y = footer_line_y - 26 if env.state.done else footer_line_y - 4
         dy = draw_wrapped_text(
             screen,
-            f"DIALOG ({last_dialogue.source.upper()})",
+            dialog_header,
             font_bold,
             COLORS["token"],
             x,
