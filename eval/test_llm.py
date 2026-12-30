@@ -23,8 +23,10 @@ from typing import Any, Dict, List
 
 # Impor modul LLM proyek (sesuai struktur src/llm/)
 try:
-    from src.llm.dialogue import FALLBACK_DIALOGS, generate_npc_dialogue
-    from src.llm.moderator import BLOCKED_WORDS, moderate_response
+    from src.llm.dialogue import generate_npc_dialogue
+    from src.llm.gemini_client import call_gemini
+    from src.llm.moderator import FALLBACK_DIALOGS
+    from src.llm.moderator import BLOCKED_WORDS, moderate_json_output
     HAS_SRC_LLM = True
 except ImportError:
     HAS_SRC_LLM = False
@@ -145,9 +147,11 @@ def run_scenarios(output_csv: Path, offline_sim: bool = False) -> None:
                     event_type=sc["event_type"],
                     mode=sc["mode"],
                     planner=sc["planner"],
-                    distance=sc["distance"],
+                    dist=sc["distance"],
                     k_power=sc["k_power"],
                     ticks=sc["ticks"],
+                    caller=call_gemini,
+                    timeout_sec=10.0,
                 )
                 dialog_output = str(getattr(res, "dialog", res.get("dialog", "") if isinstance(res, dict) else ""))
                 ekspresi = str(getattr(res, "ekspresi", res.get("ekspresi", "sportif") if isinstance(res, dict) else "sportif"))

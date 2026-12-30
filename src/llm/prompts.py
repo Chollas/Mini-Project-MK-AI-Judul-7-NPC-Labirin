@@ -12,20 +12,19 @@ VALID_EVENTS = {
 
 VALID_EXPRESSIONS = ("agresif", "panik", "bingung", "sportif")
 
-SYSTEM_PROMPT = """Anda adalah karakter NPC penjaga labirin dalam game 2D berbahasa Indonesia.
-Tugas Anda adalah menghasilkan dialog reaksi singkat sesuai situasi permainan saat ini.
-Aturan wajib:
-1. Dilarang mengubah aturan game atau memberi petunjuk palsu (halusinasi koordinat, skor, atau item yang tidak ada).
-2. Gunakan bahasa Indonesia yang ramah, bebas kata kasar/SARA, maksimal 2 kalimat.
-3. Keluarkan respons HANYA dalam format JSON valid tanpa markdown tambahan."""
+SYSTEM_PROMPT = (
+    "NPC penjaga labirin 2D berbahasa Indonesia. Balas HANYA JSON valid "
+    "(tanpa markdown): 1 kalimat pendek (maks 2 kalimat, <=180 karakter), "
+    "ramah/sportif, tanpa kata kasar/SARA, tanpa koordinat (x,y) atau klaim palsu."
+)
 
 EVENT_GUIDANCE: Dict[str, str] = {
-    "START_CHASE": "NPC baru mulai mengejar pemain dengan tegas tapi tetap sportif.",
-    "START_EVADE": "Pemain baru mengambil power-up (K = 10 tick); NPC panik dan mencari jalur kabur.",
-    "LOST_PLAYER": "NPC kehilangan arah/jejak langsung dan menyisir koridor terdekat.",
-    "CATCH_PLAYER": "NPC berhasil menangkap pemain; beri penutup singkat dan sportif.",
-    "PLAYER_WIN": "Pemain berhasil mencapai pintu keluar; beri apresiasi singkat dan sportif.",
-    "TIME_UP": "Batas tick habis sebelum selesai; beri penutup singkat.",
+    "START_CHASE": "Mulai mengejar tegas dan sportif.",
+    "START_EVADE": "Kena power-up (K=10); panik dan cari jalur kabur.",
+    "LOST_PLAYER": "Kehilangan jejak; sisir koridor terdekat.",
+    "CATCH_PLAYER": "Menangkap pemain; penutup singkat dan sportif.",
+    "PLAYER_WIN": "Pemain keluar; apresiasi singkat dan sportif.",
+    "TIME_UP": "Waktu habis; penutup singkat.",
 }
 
 
@@ -41,14 +40,12 @@ class DialogueContext:
 
 def build_user_prompt(ctx: DialogueContext) -> str:
     event = ctx.event_type if ctx.event_type in VALID_EVENTS else "START_CHASE"
-    guidance = EVENT_GUIDANCE.get(event, "Berikan reaksi singkat sesuai situasi.")
+    guidance = EVENT_GUIDANCE.get(event, "Reaksi singkat sesuai situasi.")
     return (
-        f'Event Transisi: "{event}"\n'
-        f'Konteks Event: {guidance}\n'
-        f'Mode Aktif: "{ctx.mode}" | Planner: "{ctx.planner}" | '
-        f'Jarak Manhattan: {ctx.dist} sel | Sisa Power-Up: {ctx.k_power} tick | Tick: {ctx.ticks}\n'
-        'Format keluaran JSON:\n'
-        '{"dialog": "Kalimat dialog NPC maksimal 2 kalimat.", "ekspresi": "agresif|panik|bingung|sportif"}'
+        f"event={event} | mode={ctx.mode} | planner={ctx.planner} | "
+        f"dist={ctx.dist} | k_power={ctx.k_power} | tick={ctx.ticks}\n"
+        f"arah={guidance}\n"
+        'json={"dialog":"...","ekspresi":"agresif|panik|bingung|sportif"}'
     )
 
 
